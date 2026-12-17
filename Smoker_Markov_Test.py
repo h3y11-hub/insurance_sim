@@ -1,63 +1,65 @@
 # The smoker markov chain might not provide more accuracy to the model, and uses up a lot of calculation
 # Also since the smoker transition states only increases smokers/ex-smokers over time, I figure it could be replaced by a higher smoker non-disclosure
+# Removed smoker transitions also means lower different mortality experiences as before
+# Added performance indicators at the end of runs
+# Used ProcessPoolExecutor to increase speed
+# Achieved almost instantaneous VNB, and the whole simulation runs in under 1 minute.
 
+import time
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import pandas as pd
-import time
 
-# Initialise Tests =======================
-n=10000
-gen_years=5
-sim_years=30
-profit_loading_test=0.15
+# ==================== Simulation Setup ====================
+n = 10_000
+gen_years = 5
+sim_years = 30
+profit_loading_test = 0.15
 n_simulation = 150
+max_workers = 4  # Keeps total RAM low on Windows while parallelizing seeds
 
 # ==================== Assumptions ====================
-# Feel free to change anything, nothing is set in stone before your death
-initial_lapse_rate = 0.08 # decreases over time
+initial_lapse_rate = 0.08  # Decreases linearly to final_lapse_rate by Year 9
 final_lapse_rate = 0.005
-interest_rate = 0.03
-expected_lapse_rate = 0.01
+interest_rate = 0.03       # Statutory pricing & reserving rate
 target_capital_ratio = 2.0
-rdr = 0.09
+rdr = 0.09                 # Shareholder risk discount rate
 
-# Smoking
-# Prevalence: 19% current, 1% ex (Malaysia GATS, 2023)
-# Late initiation (after 18) is rare; ~0.05% per year is a rough estimate.
-# stop_smoking_chance and relapse_chance are tuned so the ex/current
-# ratio stays roughly stable over time.
+# Smoking prevalence (Malaysia GATS, 2023)
 s_chance = 0.19
 exs_chance = 0.01
-nons_chance = 0.8
-start_smoking_chance = 0.0005
-stop_smoking_chance = 0.024
-relapse_chance = 0.45
-
-weight_change_chance = 0.03
-
+nons_chance = 0.80
 
 fund_mean_return = 0.04
 fund_std_return = 0.04
-acq_cost = 300.0  # One-time underwriting/commission cost at issue
-maint_cost = 40.0  # Annual admin cost per active policy (fixed)
+acq_cost = 300.0   # One-time underwriting/commission cost at issue
+maint_cost = 40.0  # Annual admin cost per active policy
 
-# One-time setup: mort[gender_code, age_at_issue, policy_year]
-# (assuming your CSV rows are indexed by age 0..65 and columns are "1".."25")
+# Mortality tables: shape (2, 48, 25) -> [gender_idx, age_idx (18..65), policy_year (1..25)]
 year_cols = [str(y) for y in range(1, 26)]
 mort_m = pd.read_csv("mortality_table_m.csv")[year_cols].to_numpy()
 mort_f = pd.read_csv("mortality_table_f.csv")[year_cols].to_numpy()
 mort = np.stack([mort_m, mort_f], axis=0)
 
+# Stress scenarios: (mortality_shock, smoker_lie_chance, yr5_market_crash, lapse_shock)
+SCENARIOS = {
+    "base_scenario":    (1.0, 0.05, 0.00, 1.0),
+    "mortality_shock":  (1.2, 0.05, 0.00, 1.0),  # +20% mortality across all lives
+    "smoker_liar":      (1.0, 0.35, 0.00, 1.0),  # 70% of smokers misreport status
+    "market_shock":     (1.0, 0.05, 0.20, 1.0),  # -20% investment return in Year 5
+    "lapse_shock":      (1.0, 0.05, 0.00, 2.5),  # 2.5x lapse rates (20% Yr 2 lapse)
+    "mortality_market": (1.2, 0.05, 0.20, 1.0),
+    "smoker_lapse":     (1.0, 0.35, 0.00, 2.5),
+    "disaster":         (1.2, 0.35, 0.20, 2.5),
+}
 
-# Calculations ============================
-def calc_q_multiplier(df, smoker_col = "reported_smoker_status"):
+
+# ==================== Pricing & Reserves ====================
+def calc_q_multiplier(df, smoker_col="reported_smoker_status"):
     mult = np.ones(len(df))
-
-    # Binary conditions -> np.where
     mult *= np.where(df["cancer_history"] == "History of Cancer", 1.2, 1.0)
     mult *= np.where(df["occupation_at_issue"] == "Class 2", 1.3, 1.0)
 
-    # Multi-branch conditions -> np.select (evaluated top-to-bottom like if/elif)
     bmi = df["bmi"]
     mult *= np.select(
         [bmi < 18.5, bmi > 35, bmi > 30, bmi > 25],
@@ -65,226 +67,122 @@ def calc_q_multiplier(df, smoker_col = "reported_smoker_status"):
         default=1.0,
     )
 
-    # Category mapping -> .map()
     smoker_map = {"Non-Smoker": 1.0, "Ex-Smoker": 1.2, "Smoker": 2.0}
     mult *= df[smoker_col].map(smoker_map).to_numpy()
-
     return mult
 
-def calc_premium_amount(df, mort, interest_rate, profit_loading):
-    n = len(df)
+
+def calc_pricing_and_reserves(df, mort, interest_rate, profit_loading):
+    """
+    Computes net_premium, gross_premium, and the full end-of-year prospective
+    reserve schedule (n, max_term) for every policy in one vectorized pass.
+    """
+    n_pol = len(df)
     gender_idx = (df["gender"] == "Female").astype(int).to_numpy()
     age_idx = df["age_at_issue"].to_numpy() - 18
     term = df["policy_term"].to_numpy()
     sum_assured = df["sum_assured"].to_numpy()
     q_mult = df["q_multiplier"].to_numpy()
 
-    pv_annuity = np.zeros(n)
-    pv_death = np.zeros(n)
-    tpx = np.ones(n)
+    max_term = int(term.max())
+    years = np.arange(1, max_term + 1)[None, :]
+    in_term = years <= term[:, None]
 
-    for year in range(1, int(term.max()) + 1):
-        in_term = year <= term  # True only for policies still active in this year
-        q = np.minimum(mort[gender_idx, age_idx, year - 1] * q_mult, 1.0)
-        q = np.where(in_term, q, 0.0)
+    q_all = np.minimum(
+        mort[gender_idx[:, None], age_idx[:, None], np.arange(max_term)[None, :]] * q_mult[:, None],
+        1.0,
+    )
+    q_all = np.where(in_term, q_all, 0.0)
 
-        v_start = 1.0 / (1.0 + interest_rate) ** (year - 1)  # Premium paid at start of year
-        v_end = 1.0 / (1.0 + interest_rate) ** year          # Benefit paid at end of year
+    lapse_all = np.maximum((9.0 - years) / 8.0 * initial_lapse_rate, final_lapse_rate)
+    lapse_all = np.where(in_term, lapse_all, 0.0)
 
-        pv_annuity += np.where(in_term, tpx * v_start, 0.0)
-        pv_death += np.where(in_term, tpx * q * v_end, 0.0)
-        lapse_t = np.maximum((9 - year) / 8 * initial_lapse_rate, final_lapse_rate) # if this is removed, remove from calc_reserve too
-        tpx *= (1.0 - q) * (1.0 - lapse_t)
+    # Survival probability to start of policy year k (tpx[:, 0] = 1.0)
+    step_surv = (1.0 - q_all) * (1.0 - lapse_all)
+    tpx = np.ones((n_pol, max_term))
+    if max_term > 1:
+        tpx[:, 1:] = np.cumprod(step_surv[:, :-1], axis=1)
 
-    net_premium = (pv_death * sum_assured) / pv_annuity
-    gross_premium = (net_premium + maint_cost + (acq_cost / pv_annuity)) * (1.0 + profit_loading)
-    return net_premium, gross_premium
+    v_start = 1.0 / ((1.0 + interest_rate) ** np.arange(max_term))[None, :]
+    v_end = 1.0 / ((1.0 + interest_rate) ** np.arange(1, max_term + 1))[None, :]
 
-def calc_reserve(df, mort, interest_rate):
-    n = len(df)
-    if n == 0:
-        return np.array([])
+    pv_annuity_vec = np.where(in_term, tpx * v_start, 0.0)
+    pv_death_vec = np.where(in_term, tpx * q_all * v_end, 0.0)
 
-    gender_idx = (df["gender"] == "Female").astype(int).to_numpy()
-    age_idx = df["age_at_issue"].to_numpy() - 18
-    term = df["policy_term"].to_numpy()
-    elapsed = df["years_elapsed"].to_numpy()
-    sum_assured = df["sum_assured"].to_numpy()
-    net_premium = df["net_premium"].to_numpy()
-    q_mult = df["q_multiplier"].to_numpy()
+    pv_annuity_0 = pv_annuity_vec.sum(axis=1)
+    pv_death_0 = pv_death_vec.sum(axis=1)
 
-    pv_annuity = np.zeros(n)
-    pv_death = np.zeros(n)
-    tpx = np.ones(n)
+    net_premium = (pv_death_0 * sum_assured) / pv_annuity_0
+    gross_premium = (net_premium + maint_cost + (acq_cost / pv_annuity_0)) * (1.0 + profit_loading)
 
-    max_rem = int(np.max(np.maximum(term - elapsed, 0)))
+    # End-of-year prospective reserves for policy years k = 1 .. term - 1
+    reserves_sched = np.zeros((n_pol, max_term))
+    if max_term > 1:
+        rem_pv_ann = np.cumsum(pv_annuity_vec[:, ::-1], axis=1)[:, ::-1][:, 1:]
+        rem_pv_dth = np.cumsum(pv_death_vec[:, ::-1], axis=1)[:, ::-1][:, 1:]
+        grow_k = ((1.0 + interest_rate) ** np.arange(1, max_term))[None, :]
+        surv_end_k = np.maximum(tpx[:, :-1] * (1.0 - q_all[:, :-1]), 1e-30)
 
-    for step in range(max_rem):
-        policy_year = elapsed + step + 1
-        in_term = policy_year <= term
+        fut_ann = (rem_pv_ann * grow_k) / surv_end_k
+        fut_dth = (rem_pv_dth * grow_k) / surv_end_k
+        res_k = np.maximum((fut_dth * sum_assured[:, None]) - (net_premium[:, None] * fut_ann), 0.0)
 
-        lapse_t = np.maximum((9 - policy_year) / 8 * initial_lapse_rate, final_lapse_rate)  # if this is removed, remove from calc_premium too
-        tpx *= np.where(in_term, (1 - lapse_t), 0.0)
+        valid_res = np.arange(1, max_term)[None, :] < term[:, None]
+        reserves_sched[:, :-1] = np.where(valid_res, res_k, 0.0)
 
-        safe_col = np.clip(policy_year - 1, 0, mort.shape[2] - 1)
-        q = np.minimum(mort[gender_idx, age_idx, safe_col] * q_mult, 1.0)
-        q = np.where(in_term, q, 0.0)
-
-        v_start = 1.0 / (1.0 + interest_rate) ** step
-        v_end = 1.0 / (1.0 + interest_rate) ** (step + 1)
-        pv_annuity += np.where(in_term, tpx * v_start, 0.0)
-        pv_death += np.where(in_term, tpx * q * v_end, 0.0)
-        tpx *= (1.0 - q)
-
-    return np.maximum((pv_death * sum_assured) - (net_premium * pv_annuity), 0.0)
-
-def calc_launch_vnb():
-    global n
-    global gen_years
-    global sim_years
-    global profit_loading_test
-    expected_return = 0.045
-    mp_size = n * 10
-    weight_scale = n / mp_size
-
-    det_rng = np.random.default_rng(42)  # Fixed sample representing the population mix
-    launch_vnb = 0
-
-    # 3x3 Markov transition matrix for [Non-Smoker, Ex-Smoker, Smoker]
-    T_smoke = np.array([
-        [1.0 - start_smoking_chance, 0.0, start_smoking_chance],
-        [0.0, 1.0 - relapse_chance, relapse_chance],
-        [0.0, stop_smoking_chance, 1.0 - stop_smoking_chance],
-    ])
-    smoker_mult_vec = np.array([1.0, 1.2, 2.0])
-
-    def make_weighted_cohort():
-        c = generate_policies(mp_size, 1, mort, interest_rate, profit_loading_test, det_rng, 0.05)
-        c["weight"] = weight_scale
-        # Base multiplier excluding smoking (so we can apply expected smoking status each year)
-        reported_map = {"Non-Smoker": 1.0, "Ex-Smoker": 1.2, "Smoker": 2.0}
-        c["non_smoke_mult"] = c["q_multiplier"] / c["reported_smoker_status"].map(reported_map)
-        c["p_non"] = (c["actual_smoker_status"] == "Non-Smoker").astype(float)
-        c["p_ex"] = (c["actual_smoker_status"] == "Ex-Smoker").astype(float)
-        c["p_smk"] = (c["actual_smoker_status"] == "Smoker").astype(float)
-        return c
-
-    fund = 0.0
-    df = make_weighted_cohort()
-    fund -= df["weight"].sum() * acq_cost
-
-    for year in range(1, sim_years + 1):
-        if 1 < year <= gen_years:
-            new_df = make_weighted_cohort()
-            fund -= new_df["weight"].sum() * acq_cost
-            df = pd.concat([df, new_df], ignore_index=True)
-
-        active = df["status"] == "In Effect"
-        if not active.any():
-            break
-
-        # 0. Expected lapses (fractional weight reduction)
-        can_lapse = active & (df["years_elapsed"] > 0)
-        lapse_t = np.maximum(((9 - df.loc[can_lapse, "years_elapsed"]) * initial_lapse_rate) / 8, final_lapse_rate)
-        df.loc[can_lapse, "weight"] *= (1.0 - lapse_t)
-
-        # 1. Expected premiums & maintenance expenses
-        in_force = df["status"] == "In Effect"
-        w = df.loc[in_force, "weight"]
-        fund += (w * df.loc[in_force, "gross_premium"]).sum() - (w.sum() * maint_cost)
-
-        # 2. Expected investment return
-        fund *= (1.0 + expected_return)
-
-        # 3. Expected mortality using actual smoker probability distribution
-        sub = df.loc[in_force]
-        g_idx = (sub["gender"] == "Female").astype(int).to_numpy()
-        a_idx = sub["age_at_issue"].to_numpy() - 18
-        y_idx = sub["years_elapsed"].to_numpy()
-
-        p_mat = sub[["p_non", "p_ex", "p_smk"]].to_numpy() @ T_smoke
-        df.loc[in_force, ["p_non", "p_ex", "p_smk"]] = p_mat
-        expected_smoke_mult = p_mat @ smoker_mult_vec
-        q_actual = np.minimum(mort[g_idx, a_idx, y_idx] * sub["non_smoke_mult"].to_numpy() * expected_smoke_mult, 1.0)
-
-        expected_deaths = sub["weight"].to_numpy() * q_actual
-        fund -= (expected_deaths * sub["sum_assured"].to_numpy()).sum()
-
-        # Update surviving weights
-        df.loc[in_force, "weight"] -= expected_deaths
+    return net_premium, gross_premium, reserves_sched
 
 
-        # 4. Advance elapsed years & mature completed policies
-        df.loc[in_force, "years_elapsed"] += 1
-        matured = in_force & (df["years_elapsed"] >= df["policy_term"])
-        df.loc[matured, "status"] = "Matured"
-
-        # 5. Weighted year-end reserves & shareholder cash flow
-        still_active = df.loc[df["status"] == "In Effect"]
-        reserves = (calc_reserve(still_active, mort, interest_rate) * still_active["weight"]).sum()
-
-        target_fund = target_capital_ratio * reserves
-        if fund > target_fund:
-            net_cf = fund - target_fund
-            fund = target_fund
-        elif fund < reserves:
-            net_cf = -(reserves - fund)
-            fund = reserves
-        else:
-            net_cf = 0.0
-
-        launch_vnb += net_cf / ((1.0 + rdr) ** year)
-
-    return launch_vnb
-
-
-# Generating random variables =============================
-def generate_policies(n, start_id, mort, interest_rate, profit_loading, rng, smoker_lie_chance):
-    ids = np.arange(start_id, start_id + n)
-    gender = rng.choice(["Male", "Female"], size=n)
-    age_at_issue = rng.integers(18, 66, size=n)
-    policy_term = rng.choice([10, 25], size=n)
+# ==================== Policy Generation ====================
+def generate_policies(n_pol, start_id, rng, smoker_lie_chance):
+    ids = np.arange(start_id, start_id + n_pol)
+    gender = rng.choice(["Male", "Female"], size=n_pol)
+    age_at_issue = rng.integers(18, 66, size=n_pol)
+    policy_term = rng.choice([10, 25], size=n_pol)
 
     sum_assured = np.clip(
-        np.round(rng.lognormal(np.log(200_000), 0.6, size=n), -4),
+        np.round(rng.lognormal(np.log(200_000), 0.6, size=n_pol), -4),
         50_000.0,
         1_000_000.0,
     )
 
-    # Height & lognormal BMI vectorized by gender
     is_male = gender == "Male"
     height_cm = np.where(
         is_male,
-        np.clip(rng.normal(170, 7, size=n), 150, 200),
-        np.clip(rng.normal(158, 6.5, size=n), 140, 180),
+        np.clip(rng.normal(170, 7, size=n_pol), 150, 200),
+        np.clip(rng.normal(158, 6.5, size=n_pol), 140, 180),
     )
     bmi_mu = 25.5
     bmi_sigma = np.where(is_male, 4.0, 4.5)
-    sigma_log = np.sqrt(np.log(1 + (bmi_sigma / bmi_mu) ** 2))
-    mu_log = np.log(bmi_mu) - sigma_log ** 2 / 2
+    sigma_log = np.sqrt(np.log(1.0 + (bmi_sigma / bmi_mu) ** 2))
+    mu_log = np.log(bmi_mu) - sigma_log ** 2 / 2.0
     bmi = np.clip(rng.lognormal(mu_log, sigma_log), 15, 50)
-    weight_kg = bmi * (height_cm / 100) ** 2
+    weight_kg = bmi * (height_cm / 100.0) ** 2
 
     actual_smoker = rng.choice(
-        ["Smoker", "Ex-Smoker", "Non-Smoker"], size=n, p=[s_chance, exs_chance, nons_chance]
+        ["Smoker", "Ex-Smoker", "Non-Smoker"], size=n_pol, p=[s_chance, exs_chance, nons_chance]
     )
-    liars = rng.random(len(actual_smoker))
-    conditions = [((liars < smoker_lie_chance) & (actual_smoker == "Smoker")), ((liars > (1 - smoker_lie_chance)) & (actual_smoker == "Smoker"))]
-    state_change = ["Non-Smoker", "Ex-Smoker"] # 5% chance each to lie either as Non or Ex-Smoker
-    reported_smoker = np.select(conditions, state_change, default=actual_smoker)
+    liars = rng.random(n_pol)
+    reported_smoker = np.select(
+        [
+            (liars < smoker_lie_chance) & (actual_smoker == "Smoker"),
+            (liars > (1.0 - smoker_lie_chance)) & (actual_smoker == "Smoker"),
+        ],
+        ["Non-Smoker", "Ex-Smoker"],
+        default=actual_smoker,
+    )
 
-    occupation = rng.choice(["Class 1", "Class 2"], size=n, p=[0.80, 0.20])
+    occupation = rng.choice(["Class 1", "Class 2"], size=n_pol, p=[0.80, 0.20])
     cancer_hist = rng.choice(
-        ["History of Cancer", "No History of Cancer"], size=n, p=[0.01, 0.99]
+        ["History of Cancer", "No History of Cancer"], size=n_pol, p=[0.01, 0.99]
     )
 
-    df = pd.DataFrame({
+    return pd.DataFrame({
         "policy_number": ids,
         "insured_id": ids,
         "gender": gender,
         "age_at_issue": age_at_issue,
         "policy_term": policy_term,
-        "years_elapsed": np.zeros(n, dtype=int),
         "sum_assured": sum_assured,
         "height_cm": height_cm,
         "weight_kg": weight_kg,
@@ -293,154 +191,206 @@ def generate_policies(n, start_id, mort, interest_rate, profit_loading, rng, smo
         "actual_smoker_status": actual_smoker,
         "occupation_at_issue": occupation,
         "cancer_history": cancer_hist,
-        "status": "In Effect",
     })
 
-    df["q_multiplier"] = calc_q_multiplier(df) # Use reported smoker status to calculate premiums
-    df["net_premium"], df["gross_premium"] = calc_premium_amount(
-        df, mort, interest_rate, profit_loading
+
+# ==================== Deterministic Launch VNB ====================
+def calc_launch_vnb():
+    mp_size = 50_000
+    weight_scale = n / mp_size
+    det_rng = np.random.default_rng(42)
+
+    mp = generate_policies(mp_size, 1, det_rng, smoker_lie_chance=0.05)
+    mp["q_multiplier"] = calc_q_multiplier(mp, "reported_smoker_status")
+    _, gross_prem, res_sched = calc_pricing_and_reserves(mp, mort, interest_rate, profit_loading_test)
+
+    gender_idx = (mp["gender"] == "Female").astype(int).to_numpy()
+    age_idx = mp["age_at_issue"].to_numpy() - 18
+    term = mp["policy_term"].to_numpy()
+    sum_assured = mp["sum_assured"].to_numpy()
+    q_mult_actual = calc_q_multiplier(mp, "actual_smoker_status")
+
+    max_term = int(term.max())
+    years = np.arange(1, max_term + 1)[None, :]
+    in_term = years <= term[:, None]
+
+    q_actual = np.minimum(
+        mort[gender_idx[:, None], age_idx[:, None], np.arange(max_term)[None, :]] * q_mult_actual[:, None],
+        1.0,
     )
-    return df
+    q_actual = np.where(in_term, q_actual, 0.0)
 
-from concurrent.futures import ProcessPoolExecutor
+    # Start-of-year lapses apply for policy years k >= 2
+    lapse_prob = np.zeros((mp_size, max_term))
+    if max_term > 1:
+        raw_l = np.maximum(((9.0 - np.arange(1, max_term)[None, :]) * initial_lapse_rate) / 8.0, final_lapse_rate)
+        lapse_prob[:, 1:] = np.where(in_term[:, 1:], raw_l, 0.0)
 
-SCENARIOS = {
-    "base_scenario":    (1.0, 0.05, 0.0, 1.0),
-    "mortality_shock":  (1.2, 0.05, 0.0, 1.0),
-    "smoker_liar":      (1.0, 0.15, 0.0, 1.0),
-    "market_shock":     (1.0, 0.05, 0.2, 1.0),
-    "lapse_shock":      (1.0, 0.05, 0.0, 1.2),
-    "mortality_market": (1.2, 0.05, 0.2, 1.0),
-    "smoker_lapse":     (1.0, 0.15, 0.0, 1.2),
-    "disaster":         (1.2, 0.15, 0.2, 1.2),
-}
+    # Expected active weight entering each policy year k = 1..max_term (after start-of-year lapse)
+    w_start = np.zeros((mp_size, max_term))
+    w_start[:, 0] = np.where(in_term[:, 0], weight_scale, 0.0)
+    for k in range(1, max_term):
+        w_start[:, k] = np.where(in_term[:, k], w_start[:, k - 1] * (1.0 - q_actual[:, k - 1]) * (1.0 - lapse_prob[:, k]), 0.0)
 
-def _run_scenario_from_seed_data(
-    base_df, pricing_cache, issue_year, annual_returns, u_lapse, u_smoke, u_death,
-    mortality_shock, smoker_lie_chance, market_crash, lapse_shock
-):
-    n_total = len(base_df)
+    # Expected end-of-year survivors (after death check, before maturity)
+    w_end = w_start * (1.0 - q_actual)
+
+    # Aggregate expected cohort cashflows across gen_years into 1D calendar arrays
+    cal_acq = np.zeros(sim_years)
+    cal_net_prem = np.zeros(sim_years)
+    cal_claims = np.zeros(sim_years)
+    cal_reserves = np.zeros(sim_years)
+
+    cohort_acq = weight_scale * mp_size * acq_cost
+    cohort_net_prem = (w_start * (gross_prem - maint_cost)[:, None]).sum(axis=0)
+    cohort_claims = (w_start * q_actual * sum_assured[:, None]).sum(axis=0)
+    cohort_reserves = (w_end * res_sched).sum(axis=0)
+
+    for y0 in range(gen_years):
+        cal_acq[y0] += cohort_acq
+        end_idx = min(y0 + max_term, sim_years)
+        span = end_idx - y0
+        cal_net_prem[y0:end_idx] += cohort_net_prem[:span]
+        cal_claims[y0:end_idx] += cohort_claims[:span]
+        cal_reserves[y0:end_idx] += cohort_reserves[:span]
+
     fund = 0.0
-    total_pv_prem = 0.0
-    total_pv_claims = 0.0
-    total_pv_exp = 0.0
+    launch_vnb = 0.0
+    for yr in range(sim_years):
+        fund -= cal_acq[yr]
+        fund += cal_net_prem[yr]
+        fund *= (1.0 + fund_mean_return)
+        fund -= cal_claims[yr]
 
+        res = cal_reserves[yr]
+        target_fund = target_capital_ratio * res
+        if fund > target_fund:
+            net_cf = fund - target_fund
+            fund = target_fund
+        elif fund < res:
+            net_cf = -(res - fund)
+            fund = res
+        else:
+            net_cf = 0.0
+
+        launch_vnb += net_cf / ((1.0 + rdr) ** (yr + 1))
+
+    return launch_vnb
+
+
+# ==================== Fast Direct-Aggregation Simulation ====================
+def _eval_scenario(
+    issue_idx, cohort_slices, term, sum_assured, gross_prem, res_sched,
+    base_q, q_mult_actual, u_lapse, u_death, annual_returns,
+    mortality_shock, market_crash, lapse_shock
+):
+    n_total = len(term)
+    max_term = res_sched.shape[1]
+
+    k_grid = np.arange(1, max_term + 1)[None, :]
+    in_term = k_grid <= term[:, None]
+
+    # Start-of-year lapses for policy years k >= 2
+    lapse_prob = np.zeros((n_total, max_term), dtype=np.float32)
+    if max_term > 1:
+        raw_lapse = np.maximum(((9.0 - np.arange(1, max_term)[None, :]) * initial_lapse_rate) / 8.0, final_lapse_rate) * lapse_shock
+        lapse_prob[:, 1:] = np.where(in_term[:, 1:], np.clip(raw_lapse, 0.0, 1.0), 0.0)
+
+    death_prob = np.where(
+        in_term,
+        np.minimum(base_q * (q_mult_actual * mortality_shock)[:, None], 1.0),
+        0.0,
+    )
+
+    # Vectorized lifetime resolution
+    lapsed_mat = u_lapse < lapse_prob
+    died_mat = (~lapsed_mat) & (u_death < death_prob)
+    exited_mat = lapsed_mat | died_mat
+
+    has_early_exit = exited_mat.any(axis=1)
+    first_exit_idx = np.argmax(exited_mat, axis=1)
+
+    is_claimed = has_early_exit & died_mat[np.arange(n_total), first_exit_idx]
+    is_lapsed = has_early_exit & (~is_claimed)
+
+    prem_years = np.where(is_lapsed, first_exit_idx, np.where(is_claimed, first_exit_idx + 1, term))
+    res_years = np.where(has_early_exit, first_exit_idx, term - 1)
+
+    # 1. Acquisition costs
+    cal_acq = np.bincount(issue_idx, minlength=sim_years)[:sim_years].astype(float) * acq_cost
+
+    # 2. Gross premiums & maintenance costs via O(N) difference array
+    diff_prem = np.zeros(sim_years + 1)
+    diff_maint = np.zeros(sim_years + 1)
+    valid_prem = prem_years > 0
+    start_c = np.minimum(issue_idx[valid_prem], sim_years)
+    end_c = np.minimum(issue_idx[valid_prem] + prem_years[valid_prem], sim_years)
+
+    np.add.at(diff_prem, start_c, gross_prem[valid_prem])
+    np.add.at(diff_prem, end_c, -gross_prem[valid_prem])
+    np.add.at(diff_maint, start_c, maint_cost)
+    np.add.at(diff_maint, end_c, -maint_cost)
+
+    cal_gross_prem = np.cumsum(diff_prem[:-1])
+    cal_maint = np.cumsum(diff_maint[:-1])
+
+    # 3. Death claims
+    claim_cal_idx = issue_idx[is_claimed] + first_exit_idx[is_claimed]
+    in_sim_claim = claim_cal_idx < sim_years
+    cal_claims = np.bincount(
+        claim_cal_idx[in_sim_claim],
+        weights=sum_assured[is_claimed][in_sim_claim],
+        minlength=sim_years,
+    )[:sim_years]
+
+    # 4. Year-end statutory reserves summed by issue cohort
+    cal_reserves = np.zeros(sim_years)
+    s_grid = np.arange(max_term)[None, :]
+    masked_res = np.where(s_grid < res_years[:, None], res_sched, 0.0)
+    for y0, (sl_start, sl_end) in enumerate(cohort_slices):
+        if sl_end > sl_start:
+            cohort_sum = masked_res[sl_start:sl_end].sum(axis=0)
+            end_idx = min(y0 + max_term, sim_years)
+            cal_reserves[y0:end_idx] += cohort_sum[: end_idx - y0]
+
+    # 5. 30-step scalar fund & capital management loop
+    fund = 0.0
     min_surplus = 0.0
     realised_npv = 0.0
     insolvent_years = 0
 
-    # Grab precomputed premiums & multipliers for this smoker_lie_chance
-    q_mult_reported, net_prem, gross_prem = pricing_cache[smoker_lie_chance]
+    for yr in range(sim_years):
+        fund -= cal_acq[yr]
+        fund += cal_gross_prem[yr] - cal_maint[yr]
 
-    # Mutable arrays for this scenario (status: 0=Not Issued, 1=In Effect, 2=Lapsed, 3=Claimed, 4=Matured)
-    status = np.zeros(n_total, dtype=np.int8)
-    years_elapsed = np.zeros(n_total, dtype=np.int16)
-    actual_smoker = base_df["actual_smoker_status"].to_numpy().copy()
+        r_yr = annual_returns[yr] - (market_crash if yr == 4 else 0.0)  # yr == 4 is Calendar Year 5
+        fund *= (1.0 + r_yr)
+        fund -= cal_claims[yr]
 
-    # Fixed numpy views for fast indexing
-    gender_female = (base_df["gender"].to_numpy() == "Female").astype(int)
-    age_idx = base_df["age_at_issue"].to_numpy() - 18
-    term = base_df["policy_term"].to_numpy()
-    sum_assured = base_df["sum_assured"].to_numpy()
-    non_smoke_mult = q_mult_reported / base_df["reported_smoker_status"].map(
-        {"Non-Smoker": 1.0, "Ex-Smoker": 1.2, "Smoker": 2.0}
-    ).to_numpy()
-
-    # Build a lightweight view for calc_reserve
-    res_df = base_df[["gender", "age_at_issue", "policy_term", "sum_assured"]].copy()
-    res_df["q_multiplier"] = q_mult_reported
-    res_df["net_premium"] = net_prem
-
-    for year in range(1, sim_years + 1):
-        if year <= gen_years:
-            new_mask = issue_year == year
-            new_count = int(new_mask.sum())
-            status[new_mask] = 1
-            fund -= new_count * acq_cost
-            total_pv_exp += (new_count * acq_cost) / ((1.0 + interest_rate) ** (year - 1))
-
-        active_mask = status == 1
-        if not active_mask.any():
-            break
-
-        # 0. Lapse
-        can_lapse = active_mask & (years_elapsed > 0)
-        lapse_rate = np.maximum(((9 - years_elapsed) * initial_lapse_rate) / 8, final_lapse_rate) * lapse_shock
-        lapsed_mask = can_lapse & (u_lapse[:, year - 1] < lapse_rate)
-        status[lapsed_mask] = 2
-
-        # 1. Collect premiums & pay maintenance
-        in_force = status == 1
-        in_force_count = int(in_force.sum())
-        prem_this_year = gross_prem[in_force].sum()
-        fund += prem_this_year - (in_force_count * maint_cost)
-        total_pv_prem += prem_this_year / ((1.0 + interest_rate) ** (year - 1))
-        total_pv_exp += (in_force_count * maint_cost) / ((1.0 + interest_rate) ** (year - 1))
-
-        # 2. Invest fund
-        actual_return = annual_returns[year - 1] - (market_crash if year == 5 else 0.0)
-        fund *= (1.0 + actual_return)
-
-        # 3a. Smoker transitions
-        cur_smk = actual_smoker[in_force]
-        u_s = u_smoke[in_force, year - 1]
-        actual_smoker[in_force] = np.select(
-            [
-                (cur_smk == "Smoker") & (u_s < stop_smoking_chance),
-                (cur_smk == "Non-Smoker") & (u_s < start_smoking_chance),
-                (cur_smk == "Ex-Smoker") & (u_s < relapse_chance),
-            ],
-            ["Ex-Smoker", "Smoker", "Smoker"],
-            default=cur_smk,
-        )
-
-        # 3b. Deaths
-        smk_mult = np.where(
-            actual_smoker[in_force] == "Smoker", 2.0,
-            np.where(actual_smoker[in_force] == "Ex-Smoker", 1.2, 1.0)
-        )
-        q = np.minimum(
-            mort[gender_female[in_force], age_idx[in_force], years_elapsed[in_force]]
-            * non_smoke_mult[in_force] * smk_mult * mortality_shock,
-            1.0,
-        )
-        died = u_death[in_force, year - 1] < q
-        in_force_indices = np.flatnonzero(in_force)
-        died_indices = in_force_indices[died]
-        status[died_indices] = 3
-
-        claims_this_year = sum_assured[died_indices].sum()
-        fund -= claims_this_year
-        total_pv_claims += claims_this_year / ((1.0 + interest_rate) ** year)
-
-        # 4. Advance elapsed years & mature
-        still_active = status == 1
-        years_elapsed[still_active] += 1
-        status[still_active & (years_elapsed >= term)] = 4
-
-        # 5. Year-end reserves
-        alive_mask = status == 1
-        if alive_mask.any():
-            sub_res = res_df.loc[alive_mask].copy()
-            sub_res["years_elapsed"] = years_elapsed[alive_mask]
-            reserves = calc_reserve(sub_res, mort, interest_rate).sum()
-        else:
-            reserves = 0.0
-
-        # 6. Capital management
-        injection = 0.0
-        dividend = 0.0
-        if fund > target_capital_ratio * reserves:
-            dividend = fund - target_capital_ratio * reserves
-            fund = target_capital_ratio * reserves
-        elif fund < reserves:
-            pre_surplus = fund - reserves
+        res = cal_reserves[yr]
+        target_fund = target_capital_ratio * res
+        if fund > target_fund:
+            dividend = fund - target_fund
+            injection = 0.0
+            fund = target_fund
+        elif fund < res:
+            pre_surplus = fund - res
             min_surplus = min(pre_surplus, min_surplus)
             insolvent_years += 1
-            injection = reserves - fund
-            fund = reserves
+            injection = res - fund
+            dividend = 0.0
+            fund = res
+        else:
+            dividend = 0.0
+            injection = 0.0
 
-        realised_npv += (dividend - injection) / ((1.0 + rdr) ** year)
+        realised_npv += (dividend - injection) / ((1.0 + rdr) ** (yr + 1))
+
+    v_start = 1.0 / ((1.0 + interest_rate) ** np.arange(sim_years))
+    v_end = 1.0 / ((1.0 + interest_rate) ** np.arange(1, sim_years + 1))
+    total_pv_prem = np.dot(cal_gross_prem, v_start)
+    total_pv_exp = np.dot(cal_acq + cal_maint, v_start)
+    total_pv_claims = np.dot(cal_claims, v_end)
 
     pv_ratio = total_pv_prem / (total_pv_claims + total_pv_exp)
     return pv_ratio, min_surplus, insolvent_years, realised_npv
@@ -449,85 +399,121 @@ def _run_scenario_from_seed_data(
 def simulate_one_seed(seed):
     seed_rng = np.random.default_rng(seed)
 
-    # 1. Generate all gen_years cohorts ONCE for this seed
+    # 1. Generate all gen_years cohorts once for this seed
     cohorts = []
     issue_years = []
+    cohort_slices = []
     start_id = 1
-    for yr in range(1, gen_years + 1):
+    offset = 0
+    for yr in range(gen_years):
         c_n = seed_rng.poisson(n)
-        c_df = generate_policies(c_n, start_id, mort, interest_rate, profit_loading_test, seed_rng, 0.05)
+        c_df = generate_policies(c_n, start_id, seed_rng, smoker_lie_chance=0.05)
         cohorts.append(c_df)
         issue_years.append(np.full(c_n, yr, dtype=np.int16))
+        cohort_slices.append((offset, offset + c_n))
         start_id += c_n
+        offset += c_n
 
     base_df = pd.concat(cohorts, ignore_index=True)
-    issue_year = np.concatenate(issue_years)
+    issue_idx = np.concatenate(issue_years)
     n_total = len(base_df)
 
-    # 2. Precompute premiums for each unique smoker_lie_chance in SCENARIOS
+    term = base_df["policy_term"].to_numpy()
+    sum_assured = base_df["sum_assured"].to_numpy()
+    gender_idx = (base_df["gender"] == "Female").astype(int).to_numpy()
+    age_idx = base_df["age_at_issue"].to_numpy() - 18
+    max_term = int(term.max())
+
+    base_q = mort[gender_idx[:, None], age_idx[:, None], np.arange(max_term)[None, :]]
+    q_mult_actual = calc_q_multiplier(base_df, "actual_smoker_status")
+
+    # 2. Precompute pricing & reserve schedules for each unique smoker_lie_chance
     liar_draws = seed_rng.random(n_total)
     actual_smk = base_df["actual_smoker_status"].to_numpy()
     pricing_cache = {}
+
     for smok_s in {cfg[1] for cfg in SCENARIOS.values()}:
         rep_smk = np.select(
-            [(liar_draws < smok_s) & (actual_smk == "Smoker"),
-             (liar_draws > (1.0 - smok_s)) & (actual_smk == "Smoker")],
+            [
+                (liar_draws < smok_s) & (actual_smk == "Smoker"),
+                (liar_draws > (1.0 - smok_s)) & (actual_smk == "Smoker"),
+            ],
             ["Non-Smoker", "Ex-Smoker"],
             default=actual_smk,
         )
         temp_df = base_df.copy()
         temp_df["reported_smoker_status"] = rep_smk
-        q_mult = calc_q_multiplier(temp_df)
-        temp_df["q_multiplier"] = q_mult
-        net_p, gross_p = calc_premium_amount(temp_df, mort, interest_rate, profit_loading_test)
-        pricing_cache[smok_s] = (q_mult, net_p, gross_p)
+        temp_df["q_multiplier"] = calc_q_multiplier(temp_df, "reported_smoker_status")
+        _, gross_p, res_sched = calc_pricing_and_reserves(temp_df, mort, interest_rate, profit_loading_test)
+        pricing_cache[smok_s] = (gross_p, res_sched)
 
-    # 3. Pre-draw Common Random Numbers (CRN) across all sim_years
+    # 3. Pre-draw Common Random Numbers (CRN) in float32
     annual_returns = seed_rng.normal(fund_mean_return, fund_std_return, size=sim_years)
-    u_lapse = seed_rng.random((n_total, sim_years))
-    u_smoke = seed_rng.random((n_total, sim_years))
-    u_death = seed_rng.random((n_total, sim_years))
+    u_lapse = seed_rng.random((n_total, max_term), dtype=np.float32)
+    u_death = seed_rng.random((n_total, max_term), dtype=np.float32)
 
-    # 4. Run all 8 scenarios against the same seed data
+    # 4. Evaluate all scenarios on the exact same seed population
     seed_results = {}
     for name, (mort_s, smok_s, mark_s, laps_s) in SCENARIOS.items():
-        seed_results[name] = _run_scenario_from_seed_data(
-            base_df, pricing_cache, issue_year, annual_returns, u_lapse, u_smoke, u_death,
-            mort_s, smok_s, mark_s, laps_s
+        gross_p, res_sched = pricing_cache[smok_s]
+        seed_results[name] = _eval_scenario(
+            issue_idx, cohort_slices, term, sum_assured, gross_p, res_sched,
+            base_q, q_mult_actual, u_lapse, u_death, annual_returns,
+            mort_s, mark_s, laps_s,
         )
+
     return seed_results
 
 
+# ==================== Stress Test Runner ====================
 def run_stress_test():
     start_time = time.time()
     launch_vnb = calc_launch_vnb()
+    print(f"Deterministic Launch VNB: RM {launch_vnb:,.2f}\n")
 
     all_records = {name: [] for name in SCENARIOS}
-    with ProcessPoolExecutor() as executor:
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
         for seed_res in executor.map(simulate_one_seed, range(n_simulation)):
             for name, metrics in seed_res.items():
                 all_records[name].append(metrics)
 
+    summary_rows = []
     for name, rows in all_records.items():
         res_df = pd.DataFrame(rows, columns=["pv_ratio", "min_surplus", "insolvent_years", "realised_npv"])
         mean_ratio = res_df["pv_ratio"].mean()
         mean_min_surplus = res_df["min_surplus"].mean()
         mean_insolvent = res_df["insolvent_years"].mean()
         mean_npv = res_df["realised_npv"].mean()
-        profitable_count = (res_df["realised_npv"] > 0).sum()
-        profitable_pct = profitable_count / n_simulation * 100
-        npv_surplus_count = (res_df["realised_npv"] > launch_vnb).sum()
+        p05_npv = np.percentile(res_df["realised_npv"], 5)
+        profitable_count = int((res_df["realised_npv"] > 0).sum())
+        profitable_pct = profitable_count / n_simulation * 100.0
+        npv_surplus_count = int((res_df["realised_npv"] > launch_vnb).sum())
+
+        summary_rows.append({
+            "Scenario": name,
+            "PV_Ratio": round(mean_ratio, 3),
+            "Mean_NPV": round(mean_npv, 2),
+            "P05_NPV": round(p05_npv, 2),
+            "Mean_Min_Surplus": round(mean_min_surplus, 2),
+            "Insolvent_Yrs": round(mean_insolvent, 2),
+            "Profitable_%": round(profitable_pct, 1),
+            "Beat_VNB_Runs": npv_surplus_count,
+        })
 
         print(
-            f"===== [{name}] ({n_simulation} sims, n={n}/yr) =====\n"
-            f"PV(Prem) / PV(Claims) = {mean_ratio:.3f} (Expected: {1 + profit_loading_test:2.2f})\n"
-            f"Minimum Surplus:  {mean_min_surplus:15,.2f}  | Mean Insolvent Years:  {mean_insolvent:3.2f}\n"
-            f"Mean NPV:         {mean_npv:15,.2f}  | Runs NPV > Launch VNB: {npv_surplus_count:3d}\n"
-            f"Profitable Simulations: {profitable_count:3d} ({profitable_pct:2.1f}%)\n"
+            f"===== [{name}] ({n_simulation} sims, n={n:,}/yr) =====\n"
+            f"PV(Prem) / (PV(Claims) + PV(Exp)) = {mean_ratio:.3f} (Expected: {1 + profit_loading_test:.2f})\n"
+            f"Minimum Surplus:  RM {mean_min_surplus:13,.2f}  | Mean Insolvent Years:  {mean_insolvent:4.2f}\n"
+            f"Mean NPV:         RM {mean_npv:13,.2f}  | Runs NPV > Launch VNB: {npv_surplus_count:3d}\n"
+            f"Profitable Simulations: {profitable_count:3d} ({profitable_pct:4.1f}%)\n"
         )
 
+    summary_df = pd.DataFrame(summary_rows)
+    print("\n=== Executive Stress-Test Comparison ===")
+    print(summary_df.to_string(index=False))
+
     mins, secs = divmod(int(time.time() - start_time), 60)
-    print(f"Total Time Elapsed (all {len(SCENARIOS)} scenarios): {mins}m {secs}s")
+    print(f"\nTotal Time Elapsed (all {len(SCENARIOS)} scenarios): {mins}m {secs}s")
 
 
 if __name__ == "__main__":
